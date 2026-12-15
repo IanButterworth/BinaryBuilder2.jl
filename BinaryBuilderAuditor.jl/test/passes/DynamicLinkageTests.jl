@@ -495,6 +495,50 @@ end
     end
 end
 
+@testset "own libraries take precedence over dependencies' libraries" begin
+    # CompilerSupportLibraries copies `libgcc_s` out of a dependency, GCC_support_libraries:
+    # the libraries it ships must link the copies in this JLL, not the dependency's.
+    target_platform = Platform("x86_64", "linux")
+    platform = CrossPlatform(BBHostPlatform() => target_platform)
+    toolchain = CToolchain(platform; use_ccache=false)
+    libplus_c_path = joinpath(dirname(@__DIR__), "source", "libplus.c")
+    libmult_c_path = joinpath(dirname(@__DIR__), "source", "libmult.c")
+    libplus_soname = versioned_shlib("libplus", 1, target_platform)
+    libmult_soname = versioned_shlib("libmult", 2, target_platform)
+
+    mktempdir() do prefix
+        libdir = joinpath(prefix, "lib")
+        mkpath(libdir)
+        with_toolchains([toolchain]) do _, env
+            run(setenv(`$(env["CC"]) -o $(joinpath(libdir, libplus_soname)) -shared $(libplus_c_path) $(soname_flag(target_platform, libplus_soname))`, env))
+            run(setenv(`$(env["CC"]) -o $(joinpath(libdir, libmult_soname)) -shared $(libmult_c_path) -L $(libdir) -l:$(libplus_soname) $(soname_flag(target_platform, libmult_soname))`, env))
+        end
+
+        scan = scan_files(prefix, target_platform, [
+            LibraryProduct("libplus", :libplus),
+            LibraryProduct("libmult", :libmult),
+        ])
+        result = AuditResult(scan)
+        ensure_sonames!(result)
+        # A dependency that ships a library of the same SONAME, elsewhere in its prefix
+        info = AuditInfo(Dict(
+            :LibPlus_jll => AuditDependencyInfo([
+                JLLLibraryProduct(:libplus, joinpath("x86_64-linux-gnu", "lib64", libplus_soname), [], []),
+            ]),
+        ))
+        jll_lib_products = resolve_dynamic_links!(result, info).jll_lib_products
+        @test success(result.pass_results)
+        libmult = only(p for p in jll_lib_products if p.varname == :libmult)
+        @test libmult.deps == [JLLLibraryDep(nothing, :libplus)]
+
+        rpaths_consistent!(result, info)
+        @test success(result.pass_results)
+        readmeta(joinpath(libdir, libmult_soname)) do ohs
+            @test rpaths(RPath(only(ohs))) == ["\$ORIGIN"]
+        end
+    end
+end
+
 @testset "shipped libraries named like macOS system libraries get RPATHs" begin
     # macOS has a `libgcc_s.1.1.dylib`, but so does CompilerSupportLibraries_jll.  An
     # executable in `bin` linked against a shipped copy must be able to find it in `lib`.

@@ -45,9 +45,20 @@ function resolve_dynamic_links!(result::AuditResult, info::AuditInfo; extra_syst
         for lib_dep_soname in lib_deps
             lib_dep_soname = basename(lib_dep_soname)
 
-            # First, is this a library from a dependency?
+            # First, is this one of our own library products?  It takes precedence over a
+            # dependency's library of the same name (e.g. CompilerSupportLibraries_jll's
+            # `libgcc_s`, copied out of a build-time dependency).
             local jll_name, lib_varname
-            if haskey(info.sonames, lib_dep_soname)
+            own_lib_relpath = own_library_product(scan, lib_dep_soname)
+            if own_lib_relpath !== nothing
+                if haskey(scan.soname_forwards, lib_dep_soname)
+                    update_linkage!(result, rel_path, lib_dep_soname => scan.soname_forwards[lib_dep_soname])
+                end
+                jll_name = nothing
+                lib_varname = scan.library_products[own_lib_relpath].varname
+
+            # Next, is this a library from a dependency?
+            elseif haskey(info.sonames, lib_dep_soname)
                 dep_lib = info.sonames[lib_dep_soname]
                 jll_name = dep_lib.jll_name
                 lib_varname = dep_lib.varname
@@ -112,6 +123,21 @@ function resolve_dynamic_links!(result::AuditResult, info::AuditInfo; extra_syst
     sort!(result.jll_lib_products; by=jll->jll.varname)
 
     return result
+end
+
+"""
+    own_library_product(scan, soname)
+
+The path of the library product of this JLL that the dependency `soname` (or the name it
+forwards to, see `soname_forwards`) refers to, or `nothing` if it is not one of them.
+"""
+function own_library_product(scan, soname::AbstractString)
+    soname = get(scan.soname_forwards, soname, soname)
+    rel_path = get(scan.soname_locator, soname, nothing)
+    if rel_path === nothing || !haskey(scan.library_products, rel_path)
+        return nothing
+    end
+    return rel_path
 end
 
 function update_linkage!(result::AuditResult, rel_path::AbstractString,
@@ -238,10 +264,13 @@ function rpaths_consistent!(result::AuditResult, info::AuditInfo; prefix_alias::
         return
     end
 
-    # Augment `scan.soname_locator` with the dependencies' libraries
+    # Augment `scan.soname_locator` with the dependencies' libraries, except where one of
+    # our own library products has that name (see `resolve_dynamic_links!()`)
     soname_locator = copy(scan.soname_locator)
     for (soname, dep_lib) in info.sonames
-        soname_locator[soname] = dep_lib.path
+        if own_library_product(scan, soname) === nothing
+            soname_locator[soname] = dep_lib.path
+        end
     end
 
     # For each binary object, we need to build a list of the relative paths
